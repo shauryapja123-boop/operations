@@ -67,7 +67,7 @@ The access token and recipient lists are server-only settings; never use `NEXT_P
 1. Create a Supabase project and open its **SQL Editor**.
 2. Run `supabase/schema.sql`, then run `supabase/shared-data-migration.sql` and `supabase/notify-both-departments-migration.sql` in that order.
 
-If your Supabase project is already set up, run only `supabase/notify-both-departments-migration.sql` once in the SQL Editor to enable alerts for both teams.
+If your Supabase project is already set up, run `supabase/ticket-attachments-storage-migration.sql` once to create the private image bucket and Storage policies. Run `supabase/notify-both-departments-migration.sql` once to enable alerts for both teams.
 
 3. In **Project Settings → API**, copy the project URL and public anon/publishable key. Do not use the service-role key in the browser.
 4. Add `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_ANON_KEY` to `.env.local` for local development and to Vercel's environment variables for every deployment environment.
@@ -99,7 +99,7 @@ The app only needs the public anon/publishable key in `NEXT_PUBLIC_` variables. 
 
 ## Remaining production setup
 
-The ticket and notification flow uses Supabase Auth, Postgres, RLS and Realtime. Attachments are not implemented yet; before enabling them, create a **private** Storage bucket named `ticket-attachments` and add Storage RLS policies. Configure email delivery and scheduled SLA escalation separately using a trusted server/Edge Function.
+The ticket and notification flow uses Supabase Auth, Postgres, RLS and Realtime. Managers can attach up to five JPG, PNG or WebP images (5 MB each) to a ticket. Images are stored in the private `ticket-attachments` bucket and displayed through signed URLs that expire after one hour. Configure email delivery and scheduled SLA escalation separately using a trusted server/Edge Function.
 
 ### Department workflow
 - Department executive/head: see their department's tickets, enter an assignee name and update status.

@@ -4,6 +4,11 @@ export type IssueDepartment = "IT" | "Maintenance";
 export type IssueStatus = "New" | "Assigned" | "In Progress" | "On Hold" | "Resolved" | "Reopened" | "Closed";
 export type IssuePriority = "Critical" | "High" | "Medium" | "Low";
 
+export interface DemoIssueImage {
+  name: string;
+  url: string;
+}
+
 export interface DemoIssue {
   id: string;
   databaseId?: string;
@@ -19,6 +24,7 @@ export interface DemoIssue {
   age: string;
   created: string;
   reporterEmail: string;
+  images?: DemoIssueImage[];
 }
 
 const STORAGE_KEY = "operations-hub-demo-issues";
@@ -50,7 +56,16 @@ function isDemoIssue(value: unknown, outlets: string[]): value is DemoIssue {
     typeof issue.assignee === "string" &&
     typeof issue.age === "string" &&
     typeof issue.created === "string" &&
-    typeof issue.reporterEmail === "string";
+    typeof issue.reporterEmail === "string" &&
+    (issue.images === undefined || (
+      Array.isArray(issue.images) &&
+      issue.images.every(image =>
+        typeof image === "object" &&
+        image !== null &&
+        typeof (image as Record<string, unknown>).name === "string" &&
+        typeof (image as Record<string, unknown>).url === "string"
+      )
+    ));
 }
 
 export function readDemoIssues(): DemoIssue[] {

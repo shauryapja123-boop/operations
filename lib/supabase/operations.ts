@@ -1,5 +1,5 @@
 import type { DemoRole } from "../demo-auth";
-import type { DemoIssue, IssueDepartment, IssuePriority, IssueStatus } from "../demo-issues";
+import type { DemoIssue, DemoIssueImage, IssueDepartment, IssuePriority, IssueStatus } from "../demo-issues";
 import type { DemoNotification } from "../demo-notifications";
 import { createClient } from "./client";
 
@@ -16,9 +16,21 @@ type TicketRow = {
   assignee_name: string | null;
   resolved_at: string | null;
   created_at: string;
+  ticket_attachments?: TicketAttachmentRow[];
 };
 
 type RestaurantRow = { id: string; name: string };
+type TicketAttachmentRow = {
+  id: string;
+  storage_path: string;
+  file_name: string;
+  mime_type: string | null;
+};
+
+const ATTACHMENT_BUCKET = "ticket-attachments";
+const MAX_IMAGE_COUNT = 5;
+const MAX_IMAGE_SIZE = 5 * 1024 * 1024;
+const ALLOWED_IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
 
 const statusFromDatabase: Record<string, IssueStatus> = {
   new: "New",
@@ -49,10 +61,33 @@ function formatCreated(value: string): string {
   return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(value));
 }
 
-function mapTicket(row: TicketRow, locations: Map<string, string>, reporterEmail = "Manager"): DemoIssue {
+async function createSignedImageUrls(
+  supabase: ReturnType<typeof createClient>,
+  attachments: TicketAttachmentRow[]
+): Promise<DemoIssueImage[]> {
+  const signedUrls = await Promise.all(attachments.map(async attachment => {
+    const { data, error } = await supabase.storage
+      .from(ATTACHMENT_BUCKET)
+      .createSignedUrl(attachment.storage_path, 60 * 60);
+    if (error || !data?.signedUrl) {
+      throw new Error(`Could not create a signed URL for ${attachment.file_name}.`);
+    }
+    return { name: attachment.file_name, url: data.signedUrl };
+  }));
+  return signedUrls;
+}
+
+async function mapTicket(
+  supabase: ReturnType<typeof createClient>,
+  row: TicketRow,
+  locations: Map<string, string>,
+  reporterEmail = "Manager"
+): Promise<DemoIssue> {
   const priority = priorityFromDatabase[row.priority];
   const status = statusFromDatabase[row.status];
   if (!priority || !status) throw new Error(`Ticket ${row.id} has an unsupported priority or status.`);
+
+  const images = await createSignedImageUrls(supabase, row.ticket_attachments ?? []);
 
   return {
     id: row.ticket_number ?? row.id,
@@ -68,7 +103,8 @@ function mapTicket(row: TicketRow, locations: Map<string, string>, reporterEmail
     assignee: row.assignee_name ?? "Unassigned",
     age: "Open",
     created: formatCreated(row.created_at),
-    reporterEmail
+    reporterEmail,
+    images
   };
 }
 
@@ -76,7 +112,7 @@ export async function fetchSupabaseIssues(): Promise<DemoIssue[]> {
   const supabase = createClient();
   const { data, error } = await supabase
     .from("tickets")
-    .select("id,ticket_number,restaurant_id,department,category,title,description,priority,status,assignee_name,resolved_at,created_at")
+    .select("id,ticket_number,restaurant_id,department,category,title,description,priority,status,assignee_name,resolved_at,created_at,ticket_attachments(id,storage_path,file_name,mime_type)")
     .order("created_at", { ascending: false });
   if (error) throw new Error(`Could not load issues: ${error.message}`);
 
@@ -92,7 +128,77 @@ export async function fetchSupabaseIssues(): Promise<DemoIssue[]> {
     for (const restaurant of (restaurants ?? []) as RestaurantRow[]) locations.set(restaurant.id, restaurant.name);
   }
 
-  return rows.map(row => mapTicket(row, locations));
+  return Promise.all(rows.map(row => mapTicket(supabase, row, locations)));
+}
+
+function validateIssueImages(images: File[]): void {
+  if (images.length > MAX_IMAGE_COUNT) {
+    throw new Error(`Select no more than ${MAX_IMAGE_COUNT} images.`);
+  }
+  for (const image of images) {
+    if (!ALLOWED_IMAGE_TYPES.has(image.type)) {
+      throw new Error(`${image.name} is not a supported image type. Use JPG, PNG, or WebP.`);
+    }
+    if (image.size > MAX_IMAGE_SIZE) {
+      throw new Error(`${image.name} is larger than 5 MB.`);
+    }
+  }
+}
+
+async function uploadIssueImages(
+  supabase: ReturnType<typeof createClient>,
+  ticketId: string,
+  userId: string,
+  images: File[]
+): Promise<DemoIssueImage[]> {
+  const uploadedPaths: string[] = [];
+  try {
+    const uploads = await Promise.all(images.map(async image => {
+      const safeName = image.name.replace(/[^a-zA-Z0-9_.-]/g, "_");
+      const storagePath = `${ticketId}/${crypto.randomUUID()}-${safeName}`;
+      const { error } = await supabase.storage
+        .from(ATTACHMENT_BUCKET)
+        .upload(storagePath, image, { contentType: image.type, upsert: false });
+      if (error) throw new Error(`Could not upload ${image.name}: ${error.message}`);
+      uploadedPaths.push(storagePath);
+      return {
+        storage_path: storagePath,
+        file_name: image.name,
+        mime_type: image.type
+      };
+    }));
+
+    const signedImages = await Promise.all(uploads.map(async attachment => {
+      const { data, error } = await supabase.storage
+        .from(ATTACHMENT_BUCKET)
+        .createSignedUrl(attachment.storage_path, 60 * 60);
+      if (error || !data?.signedUrl) {
+        throw new Error(`Could not prepare ${attachment.file_name}.`);
+      }
+      return { name: attachment.file_name, url: data.signedUrl };
+    }));
+
+    const attachmentRows = uploads.map(attachment => ({
+      ticket_id: ticketId,
+      uploaded_by: userId,
+      ...attachment
+    }));
+    const { error } = await supabase.from("ticket_attachments").insert(attachmentRows);
+    if (error) throw new Error(`Could not save image metadata: ${error.message}`);
+
+    return signedImages;
+  } catch (error) {
+    if (uploadedPaths.length > 0) {
+      const { error: cleanupError } = await supabase.storage
+        .from(ATTACHMENT_BUCKET)
+        .remove(uploadedPaths);
+      if (cleanupError) {
+        const originalMessage = error instanceof Error ? error.message : "Could not attach the images.";
+        throw new Error(`${originalMessage} Cleanup also failed: ${cleanupError.message}`);
+      }
+    }
+    throw error;
+  }
 }
 
 export async function createSupabaseIssue(input: {
@@ -100,8 +206,10 @@ export async function createSupabaseIssue(input: {
   restaurantId: string;
   issue: Pick<DemoIssue, "title" | "description" | "department" | "category" | "priority">;
   location: string;
-}): Promise<DemoIssue> {
+  images: File[];
+}): Promise<{ issue: DemoIssue; attachmentError?: string }> {
   const supabase = createClient();
+  validateIssueImages(input.images);
   const { data, error } = await supabase
     .from("tickets")
     .insert({
@@ -113,11 +221,34 @@ export async function createSupabaseIssue(input: {
       description: input.issue.description,
       priority: input.issue.priority.toLowerCase()
     })
-    .select("id,ticket_number,restaurant_id,department,category,title,description,priority,status,assignee_name,resolved_at,created_at")
+    .select("id,ticket_number,restaurant_id,department,category,title,description,priority,status,assignee_name,resolved_at,created_at,ticket_attachments(id,storage_path,file_name,mime_type)")
     .single();
 
   if (error) throw new Error(`Could not submit issue: ${error.message}`);
-  return mapTicket(data as TicketRow, new Map([[input.restaurantId, input.location]]));
+  const ticketRow = data as TicketRow;
+  const issue = await mapTicket(
+    supabase,
+    ticketRow,
+    new Map([[input.restaurantId, input.location]])
+  );
+  if (input.images.length === 0) return { issue };
+
+  try {
+    const uploadedImages = await uploadIssueImages(
+      supabase,
+      ticketRow.id,
+      input.userId,
+      input.images
+    );
+    return { issue: { ...issue, images: uploadedImages } };
+  } catch (attachmentError) {
+    return {
+      issue,
+      attachmentError: attachmentError instanceof Error
+        ? attachmentError.message
+        : "The issue was created, but its images could not be attached."
+    };
+  }
 }
 
 export async function updateSupabaseIssue(issue: DemoIssue, updates: Partial<DemoIssue>): Promise<void> {

@@ -28,6 +28,20 @@ const statusClass: Record<IssueStatus,string> = {
   "New":"new", "Assigned":"assigned", "In Progress":"progress", "On Hold":"hold", "Resolved":"resolved", "Reopened":"reopened", "Closed":"closed"
 };
 const priorityClass: Record<DemoIssue["priority"],string> = { Critical:"critical", High:"high", Medium:"medium", Low:"low" };
+const MAX_IMAGE_COUNT = 5;
+const MAX_IMAGE_SIZE = 5 * 1024 * 1024;
+const ALLOWED_IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => typeof reader.result === "string"
+      ? resolve(reader.result)
+      : reject(new Error(`Could not read ${file.name}.`));
+    reader.onerror = () => reject(new Error(`Could not read ${file.name}.`));
+    reader.readAsDataURL(file);
+  });
+}
 
 async function sendWhatsAppIssueAlert(issue: DemoIssue, supabaseMode: boolean): Promise<number> {
   const body = supabaseMode
@@ -95,6 +109,8 @@ export default function DashboardClient({ role, email, outlet, userId, restauran
   const [creatingManager,setCreatingManager] = useState(false);
   const [passwordEdits,setPasswordEdits] = useState<Record<string,string>>({});
   const [form,setForm] = useState({title:"",department:"IT" as "IT"|"Maintenance",category:"POS / Billing",priority:"Medium" as DemoIssue["priority"],description:""});
+  const [selectedImages,setSelectedImages] = useState<File[]>([]);
+  const [imageError,setImageError] = useState("");
   const notificationReader = `${role}:${email.trim().toLocaleLowerCase()}`;
   const roleNotifications = role === "restaurant_manager"
     ? []
@@ -117,6 +133,14 @@ export default function DashboardClient({ role, email, outlet, userId, restauran
   ),[roleIssues,active,statusFilter,deptFilter,query]);
   const openCount=roleIssues.filter(i=>!["Closed","Resolved"].includes(i.status)).length;
   const overdueCount=2;
+  const selectedImagePreviews = useMemo(
+    () => selectedImages.map(file => ({ name: file.name, url: URL.createObjectURL(file) })),
+    [selectedImages]
+  );
+
+  useEffect(() => () => {
+    selectedImagePreviews.forEach(preview => URL.revokeObjectURL(preview.url));
+  }, [selectedImagePreviews]);
 
   useEffect(() => {
     if (supabaseMode) {
@@ -371,6 +395,33 @@ export default function DashboardClient({ role, email, outlet, userId, restauran
     }
   }
 
+  function handleImageSelection(event: React.ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(event.target.files ?? []);
+    const nextFiles = [...selectedImages, ...files];
+    event.target.value = "";
+    if (nextFiles.length > MAX_IMAGE_COUNT) {
+      setImageError(`Select no more than ${MAX_IMAGE_COUNT} images.`);
+      return;
+    }
+    const invalidFile = nextFiles.find(file =>
+      !ALLOWED_IMAGE_TYPES.has(file.type) || file.size > MAX_IMAGE_SIZE
+    );
+    if (invalidFile) {
+      setImageError(!ALLOWED_IMAGE_TYPES.has(invalidFile.type)
+        ? `${invalidFile.name} is not a supported image type. Use JPG, PNG, or WebP.`
+        : `${invalidFile.name} is larger than 5 MB.`);
+      return;
+    }
+    setImageError("");
+    setSelectedImages(nextFiles);
+  }
+
+  function closeNewIssueModal() {
+    setShowNew(false);
+    setSelectedImages([]);
+    setImageError("");
+  }
+
   async function createIssue(e:React.FormEvent) {
     e.preventDefault();
     if (supabaseMode) {
@@ -379,13 +430,17 @@ export default function DashboardClient({ role, email, outlet, userId, restauran
         return;
       }
       let item: DemoIssue;
+      let attachmentError = "";
       try {
-        item = await createSupabaseIssue({
+        const result = await createSupabaseIssue({
           userId,
           restaurantId,
           issue: form,
-          location: outlet
+          location: outlet,
+          images: selectedImages
         });
+        item = result.issue;
+        attachmentError = result.attachmentError ?? "";
       } catch (error) {
         console.error("Could not submit issue to Supabase.", error);
         showNotice(error instanceof Error ? error.message : "Could not submit the issue.", true);
@@ -393,27 +448,52 @@ export default function DashboardClient({ role, email, outlet, userId, restauran
         return;
       }
       setIssues(current => [item, ...current]);
-      setShowNew(false);
+      closeNewIssueModal();
       setActive("My Issues");
       setForm(current => ({ ...current, title: "", description: "" }));
       try {
         const accepted = await sendWhatsAppIssueAlert(item, true);
-        showNotice(`Issue submitted — ${item.id}. IT, Maintenance, and Admin were notified in-app; WhatsApp accepted ${accepted} alert(s).`);
+        showNotice(
+          attachmentError
+            ? `Issue submitted — ${item.id}. ${attachmentError} WhatsApp accepted ${accepted} alert(s).`
+            : `Issue submitted — ${item.id}. IT, Maintenance, and Admin were notified in-app; WhatsApp accepted ${accepted} alert(s).`,
+          Boolean(attachmentError)
+        );
       } catch (error) {
         if (error instanceof Error && error.message === "WhatsApp alerts are not enabled.") {
-          showNotice(`Issue submitted — ${item.id}. IT, Maintenance, and Admin were notified in-app.`);
+          showNotice(
+            attachmentError
+              ? `Issue submitted — ${item.id}. ${attachmentError}`
+              : `Issue submitted — ${item.id}. IT, Maintenance, and Admin were notified in-app.`,
+            Boolean(attachmentError)
+          );
         } else {
           console.error("Issue was created, but the WhatsApp alerts failed.", error);
-          showNotice(`Issue submitted — ${item.id}. In-app alerts were sent to IT, Maintenance, and Admin, but WhatsApp failed: ${error instanceof Error ? error.message : "Unknown error."}`, true);
+          showNotice(
+            attachmentError
+              ? `Issue submitted — ${item.id}. ${attachmentError} WhatsApp failed: ${error instanceof Error ? error.message : "Unknown error."}`
+              : `Issue submitted — ${item.id}. In-app alerts were sent to IT, Maintenance, and Admin, but WhatsApp failed: ${error instanceof Error ? error.message : "Unknown error."}`,
+            true
+          );
         }
       }
       setTimeout(()=>setNotice(""),5000);
       return;
     }
 
+    let images: DemoIssue["images"];
+    try {
+      images = await Promise.all(selectedImages.map(async file => ({
+        name: file.name,
+        url: await readFileAsDataUrl(file)
+      })));
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : "Could not read the selected images.", true);
+      return;
+    }
     const next = 126 + issues.length - INITIAL_ISSUES.length;
-    const item:DemoIssue={...form,id:`OPS-2026-${String(next).padStart(5,"0")}`,location:outlet ?? "Noida Sector 18",reporterEmail:email,status:"New",assignee:"Unassigned",age:"Just now",created:"Just now"};
-    setIssues([item,...issues]); setShowNew(false); setActive("My Issues");
+    const item:DemoIssue={...form,id:`OPS-2026-${String(next).padStart(5,"0")}`,location:outlet ?? "Noida Sector 18",reporterEmail:email,status:"New",assignee:"Unassigned",age:"Just now",created:"Just now",images};
+    setIssues([item,...issues]); closeNewIssueModal(); setActive("My Issues");
     setNotifications(current => [createDemoNotification(item), ...current]);
     setForm({...form,title:"",description:""});
     try {
@@ -655,15 +735,25 @@ export default function DashboardClient({ role, email, outlet, userId, restauran
       </div>
     </section>
 
-    {showNew&&<div className="overlay" onMouseDown={e=>{if(e.target===e.currentTarget)setShowNew(false)}}><form className="modal" onSubmit={createIssue}><div className="modal-head"><div><div className="eyebrow">NEW SUPPORT REQUEST</div><h2>Raise an issue</h2><p>Share the details so the right team can help.</p></div><button type="button" className="icon-btn" onClick={()=>setShowNew(false)}><X/></button></div>
+    {showNew&&<div className="overlay" onMouseDown={e=>{if(e.target===e.currentTarget)closeNewIssueModal()}}><form className="modal" onSubmit={createIssue}><div className="modal-head"><div><div className="eyebrow">NEW SUPPORT REQUEST</div><h2>Raise an issue</h2><p>Share the details so the right team can help.</p></div><button type="button" className="icon-btn" onClick={closeNewIssueModal}><X/></button></div>
       <label>Issue title<input required maxLength={120} placeholder="e.g. POS terminal not working" value={form.title} onChange={e=>setForm({...form,title:e.target.value})}/></label>
       <div className="form-row"><label>Your outlet<input readOnly value={outlet}/></label><label>Department<select value={form.department} onChange={e=>setForm({...form,department:e.target.value as "IT"|"Maintenance",category:e.target.value==="IT"?"POS / Billing":"Air Conditioning"})}><option>IT</option><option>Maintenance</option></select></label></div>
       <div className="form-row"><label>Category<select value={form.category} onChange={e=>setForm({...form,category:e.target.value})}>{(form.department==="IT"?["POS / Billing","Network / Internet","Printer","CCTV / Network","Software","Hardware","Other"]:["Air Conditioning","Electrical","Plumbing","Kitchen Equipment","Civil / Carpentry","Other"]).map(c=><option key={c}>{c}</option>)}</select></label><label>Priority<select value={form.priority} onChange={e=>setForm({...form,priority:e.target.value as DemoIssue["priority"]})}><option>Low</option><option>Medium</option><option>High</option><option>Critical</option></select></label></div>
       <label>Description<textarea required rows={4} placeholder="Describe what happened, where it happened and how operations are affected..." value={form.description} onChange={e=>setForm({...form,description:e.target.value})}/></label>
-      <div className="upload-hint"><Paperclip size={15}/> Attachments will be available after backend setup.</div><div className="modal-actions"><button type="button" className="secondary-btn" onClick={()=>setShowNew(false)}>Cancel</button><button className="primary-btn" type="submit"><Send size={15}/> Submit issue</button></div>
+      <div className="image-upload-section">
+        <label htmlFor="issue-images">Images <span>Optional · up to 5 JPG, PNG or WebP files, 5 MB each</span></label>
+        <input id="issue-images" type="file" accept="image/jpeg,image/png,image/webp" multiple onChange={handleImageSelection}/>
+        {imageError&&<p className="image-error" role="alert">{imageError}</p>}
+        {selectedImagePreviews.length>0&&<div className="image-previews">{selectedImagePreviews.map((preview,index)=><div className="image-preview" key={`${preview.name}-${index}`}>
+          <Image src={preview.url} alt={preview.name} width={96} height={72} unoptimized/>
+          <span>{preview.name}</span>
+          <button type="button" aria-label={`Remove ${preview.name}`} onClick={()=>setSelectedImages(current=>current.filter((_,fileIndex)=>fileIndex!==index))}><X size={13}/></button>
+        </div>)}</div>}
+      </div>
+      <div className="modal-actions"><button type="button" className="secondary-btn" onClick={closeNewIssueModal}>Cancel</button><button className="primary-btn" type="submit"><Send size={15}/> Submit issue</button></div>
     </form></div>}
 
-    {selected&&<div className="overlay" onMouseDown={e=>{if(e.target===e.currentTarget)setSelected(null)}}><div className="modal detail-modal"><div className="modal-head"><div><div className="eyebrow">{selected.id}</div><h2>{selected.title}</h2><p>{selected.location} · {selected.created}</p></div><button className="icon-btn" onClick={()=>setSelected(null)}><X/></button></div><div className="detail-chips"><span className={`priority ${priorityClass[selected.priority]}`}>{selected.priority} priority</span><span className={`status ${statusClass[selected.status]}`}>{selected.status}</span><span className="dept">{selected.department}</span></div><div className="detail-grid"><div><small>Category</small><b>{selected.category}</b></div><div><small>Assigned to</small><b>{selected.assignee}</b></div><div><small>Restaurant</small><b>{selected.location}</b></div><div><small>Ticket age</small><b>{selected.age}</b></div>{isResolved(selected)&&<div><small>Resolved at</small><b>{formatResolvedAt(selected.resolved_at)}</b></div>}</div>{role !== "restaurant_manager" && <><label>Assign to<input value={selected.assignee} onChange={e=>handleAssigneeChange(selected.id,e.target.value)} placeholder="Enter team member name"/></label><label>Update status<select value={selected.status} onChange={e=>handleStatusChange(selected.id,e.target.value as IssueStatus)}>{Object.keys(statusClass).map(s=><option key={s}>{s}</option>)}</select></label></>}<div className="timeline"><b>Activity</b><p><i/> Ticket created by Restaurant Manager <small>{selected.created}</small></p><p><i/> Current status: {selected.status}{isResolved(selected)&&selected.resolved_at&&<> <small>{formatResolvedAt(selected.resolved_at)}</small></>}</p></div><div className="modal-actions"><button className="secondary-btn" onClick={()=>setSelected(null)}>Close</button></div></div></div>}
+    {selected&&<div className="overlay" onMouseDown={e=>{if(e.target===e.currentTarget)setSelected(null)}}><div className="modal detail-modal"><div className="modal-head"><div><div className="eyebrow">{selected.id}</div><h2>{selected.title}</h2><p>{selected.location} · {selected.created}</p></div><button className="icon-btn" onClick={()=>setSelected(null)}><X/></button></div><div className="detail-chips"><span className={`priority ${priorityClass[selected.priority]}`}>{selected.priority} priority</span><span className={`status ${statusClass[selected.status]}`}>{selected.status}</span><span className="dept">{selected.department}</span></div><div className="detail-grid"><div><small>Category</small><b>{selected.category}</b></div><div><small>Assigned to</small><b>{selected.assignee}</b></div><div><small>Restaurant</small><b>{selected.location}</b></div><div><small>Ticket age</small><b>{selected.age}</b></div>{isResolved(selected)&&<div><small>Resolved at</small><b>{formatResolvedAt(selected.resolved_at)}</b></div>}</div>{selected.images&&selected.images.length>0&&<div className="issue-images"><b>Images</b><div>{selected.images.map((image,index)=><a href={image.url} target="_blank" rel="noreferrer" key={`${image.name}-${index}`}><Image src={image.url} alt={image.name} width={140} height={105} unoptimized/><span>{image.name}</span></a>)}</div></div>}{role !== "restaurant_manager" && <><label>Assign to<input value={selected.assignee} onChange={e=>handleAssigneeChange(selected.id,e.target.value)} placeholder="Enter team member name"/></label><label>Update status<select value={selected.status} onChange={e=>handleStatusChange(selected.id,e.target.value as IssueStatus)}>{Object.keys(statusClass).map(s=><option key={s}>{s}</option>)}</select></label></>}<div className="timeline"><b>Activity</b><p><i/> Ticket created by Restaurant Manager <small>{selected.created}</small></p><p><i/> Current status: {selected.status}{isResolved(selected)&&selected.resolved_at&&<> <small>{formatResolvedAt(selected.resolved_at)}</small></>}</p></div><div className="modal-actions"><button className="secondary-btn" onClick={()=>setSelected(null)}>Close</button></div></div></div>}
     {notice&&<div className={`toast ${noticeError?"toast-error":""}`} role={noticeError?"alert":"status"}>{noticeError?<AlertCircle size={17}/>:<CheckCircle2 size={17} />}{notice}<button onClick={()=>setNotice("")}><X size={14}/></button></div>}
   </main>;
 }
